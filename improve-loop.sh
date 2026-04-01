@@ -25,6 +25,8 @@ set -e
 MAX_FIX_LOOPS=7
 MAX_REPLAN=2
 STUCK_THRESHOLD=3
+MAX_EVOLUTION=5          # ⭐ 품질 진화 최대 반복 횟수
+QUALITY_THRESHOLD=8      # ⭐ 이 점수 이상이면 진화 루프 종료 (10점 만점)
 MODEL="opus"
 SKIP_PERMS="--dangerously-skip-permissions"
 
@@ -480,59 +482,179 @@ if [ "$HAS_BUGS" = true ]; then
 fi
 
 # ============================================================
-# Phase 4: 원본 vs 개선본 비교 리포트
+# Phase 4: ⭐ 품질 진화 루프
 # ============================================================
-echo -e "${MAGENTA}📊 Phase 4: 원본 vs 개선본 비교 분석 중...${NC}"
+EVOLUTION_COUNT=1
+QUALITY_PASS=false
+BEST_SCORE=0
+BEST_EVOLUTION=1
 
-claude -p "당신은 시니어 개발자이자 기술 리뷰어입니다.
+while [ $EVOLUTION_COUNT -le $MAX_EVOLUTION ] && [ "$QUALITY_PASS" = false ]; do
 
-두 프로젝트를 비교 분석해주세요:
+    echo ""
+    echo -e "${MAGENTA}╔══════════════════════════════════════════╗${NC}"
+    echo -e "${MAGENTA}║  ⭐ 품질 평가 (라운드 ${EVOLUTION_COUNT}/${MAX_EVOLUTION})              ║${NC}"
+    echo -e "${MAGENTA}╚══════════════════════════════════════════╝${NC}"
+
+    REQUIREMENTS=$(cat "$DOCS_DIR/improvement_requirements.md")
+
+    QUALITY_EVAL=$(claude -p "당신은 세계적인 수준의 소프트웨어 평론가입니다.
+절대로 관대하지 마세요. '괜찮다'는 불합격입니다. '정말 좋다'만 합격입니다.
+
+원본 프로젝트: $ORIGINAL_DIR
+개선본 프로젝트: $IMPROVED_DIR
+
+두 프로젝트를 비교하면서, 개선본을 4가지 기준으로 평가하세요.
+
+=== 개선 요구사항 ===
+$REQUIREMENTS
+=== 끝 ===
+
+## 평가 기준 (각 10점 만점)
+
+### 1. 기능 완성도 (10점)
+- 요구된 개선사항이 모두 반영되었는가?
+- 기존 기능이 깨지지 않고 보존되었는가?
+
+### 2. 코드 품질 (10점)
+- 원본 대비 코드 구조가 개선되었는가?
+- 중복 제거, 에러 처리가 잘 되어 있는가?
+
+### 3. 독창성 (10점)
+- 단순한 땜질이 아니라 근본적인 개선인가?
+- 창의적이고 영리한 해결법이 있는가?
+
+### 4. 사용자 경험 (10점)
+- 실제 사용자 입장에서 원본보다 확실히 나아졌는가?
+- 에러 메시지, UI, 성능 등이 개선되었는가?
+
+## 출력 포맷
+
+# 품질 평가 (라운드 ${EVOLUTION_COUNT})
+## 점수
+- 기능 완성도: [X]/10
+- 코드 품질: [X]/10
+- 독창성: [X]/10
+- 사용자 경험: [X]/10
+- 종합 점수: [X]/10
+
+## 원본 대비 개선된 점
+## 아직 아쉬운 점
+## 다음 라운드에서 시도할 완전히 다른 접근법
+
+## 종합 판정: PASS / FAIL
+(종합 점수 ${QUALITY_THRESHOLD} 이상이면 PASS)
+" \
+      --model "$MODEL" \
+      $SKIP_PERMS \
+      --output-format text)
+
+    echo "$QUALITY_EVAL" > "$DOCS_DIR/quality_eval_round_${EVOLUTION_COUNT}.md"
+    echo -e "${GREEN}✅ 품질 평가 완료${NC}"
+
+    SCORE=$(echo "$QUALITY_EVAL" | grep -oP '종합 점수:\s*\K[0-9]+' || echo "0")
+    echo -e "${MAGENTA}   📊 라운드 ${EVOLUTION_COUNT} 종합 점수: ${SCORE}/10${NC}"
+
+    if [ "$SCORE" -gt "$BEST_SCORE" ]; then
+        BEST_SCORE=$SCORE
+        BEST_EVOLUTION=$EVOLUTION_COUNT
+        # 베스트 버전 백업
+        rsync -a --delete "$IMPROVED_DIR/" "${IMPROVED_DIR}_best/" 2>/dev/null || true
+        echo -e "${GREEN}   🏆 현재 베스트: 라운드 ${BEST_EVOLUTION} (${BEST_SCORE}점)${NC}"
+    fi
+
+    if echo "$QUALITY_EVAL" | grep -qi "종합 판정.*PASS"; then
+        QUALITY_PASS=true
+        echo -e "${GREEN}   🎉 품질 기준 달성!${NC}"
+    elif [ $EVOLUTION_COUNT -lt $MAX_EVOLUTION ]; then
+        EVOLUTION_COUNT=$((EVOLUTION_COUNT + 1))
+        echo -e "${MAGENTA}   🧬 품질 미달 — 라운드 ${EVOLUTION_COUNT}으로 진화합니다${NC}"
+
+        # 원본에서 다시 복사해서 새로운 개선 시도
+        rsync -a --delete \
+            --exclude='node_modules' --exclude='.git' --exclude='__pycache__' \
+            "$ORIGINAL_DIR/" "$IMPROVED_DIR/"
+        mkdir -p "$DOCS_DIR"
+
+        # 이전 라운드들의 평가를 넘겨서 다른 접근을 유도
+        run_analysis_and_planning "이전 ${EVOLUTION_COUNT-1}개 라운드의 품질 평가 참고:
+$(cat "$DOCS_DIR"/quality_eval_round_*.md 2>/dev/null)
+
+이전 접근법과 완전히 다른 방법을 시도하세요."
+        run_improvement
+
+        # 새 라운드도 버그 검증
+        FIX_COUNT=0
+        HAS_BUGS=true
+        PREV_BUG_SUMMARY=""
+        SAME_BUG_COUNT=0
+        rm -f "$DOCS_DIR"/fix_round_*.md "$DOCS_DIR"/eval_round_*.md
+
+        while [ "$HAS_BUGS" = true ] && [ $FIX_COUNT -lt $MAX_FIX_LOOPS ]; do
+            FIX_COUNT=$((FIX_COUNT + 1))
+            EVAL_RESULT=$(claude -p "회의적인 QA 엔지니어로서 프로젝트를 검증하세요.
+프로젝트 위치: $IMPROVED_DIR
+반드시 직접 실행하고 확인하세요.
+# 검증 결과
+## 실행 결과: 성공 / 실패
+## 발견된 버그 (없으면 '없음')
+## 종합 판정: PASS / FAIL
+## 버그 요약 키워드:" \
+              --model "$MODEL" $SKIP_PERMS --output-format text)
+
+            echo "$EVAL_RESULT" > "$DOCS_DIR/eval_round_${FIX_COUNT}.md"
+
+            if echo "$EVAL_RESULT" | grep -qi "종합 판정.*PASS"; then
+                HAS_BUGS=false
+            elif [ $FIX_COUNT -lt $MAX_FIX_LOOPS ]; then
+                claude -p "버그를 수정하세요. 프로젝트: $IMPROVED_DIR
+=== 검증 결과 ===
+$EVAL_RESULT
+=== 끝 ===" \
+                  --model "$MODEL" $SKIP_PERMS --output-format text \
+                  > "$DOCS_DIR/fix_round_${FIX_COUNT}.md"
+            fi
+        done
+    fi
+done
+
+# 베스트 버전이 현재가 아니면 복원
+if [ "$QUALITY_PASS" = false ] && [ -d "${IMPROVED_DIR}_best" ]; then
+    rsync -a --delete "${IMPROVED_DIR}_best/" "$IMPROVED_DIR/"
+    echo -e "${YELLOW}   베스트 버전(라운드 ${BEST_EVOLUTION})으로 복원${NC}"
+fi
+rm -rf "${IMPROVED_DIR}_best" 2>/dev/null || true
+
+# ============================================================
+# Phase 5: 원본 vs 개선본 최종 비교 리포트
+# ============================================================
+echo ""
+echo -e "${BLUE}📊 Phase 5: 최종 비교 리포트 작성 중...${NC}"
+
+claude -p "시니어 개발자이자 기술 리뷰어로서 두 프로젝트를 비교하세요.
 - 원본: $ORIGINAL_DIR
 - 개선본: $IMPROVED_DIR
 
-다음을 수행하세요:
-1. 양쪽의 주요 파일들을 읽고 비교
-2. 변경된 부분을 상세히 분석
-3. 개선 효과를 객관적으로 평가
+양쪽의 주요 파일을 읽고 비교 분석하세요.
 
-다음 포맷으로 리포트를 작성하세요:
-
-# 🔄 개선 비교 리포트
-
+# 최종 비교 리포트
 ## 변경 요약
-| 항목 | 원본 | 개선본 |
-|------|------|--------|
-| 파일 수 | | |
-| 코드 라인 수 | | |
-| 주요 변경 | | |
-
-## 개선된 점
-1. [항목]: [before → after 설명]
-2. ...
-
-## 유지된 점 (기존 기능 보존)
-- [보존된 기능 목록]
-
-## 주의할 점
-- [개선본 사용 시 알아야 할 것]
-
+## 개선된 점 (before → after)
+## 기존 기능 보존 확인
 ## 마이그레이션 가이드
-[원본에서 개선본으로 전환할 때 해야 할 것]
-
-## 최종 평가
-[10점 만점 개선도 점수와 근거]
+## 최종 평가 (10점 만점)
 " \
   --model "$MODEL" \
   $SKIP_PERMS \
   --output-format text \
   > "$DOCS_DIR/comparison_report.md"
 
-echo -e "${GREEN}✅ 비교 리포트 완료 → docs_improvement/comparison_report.md${NC}"
-echo ""
+echo -e "${GREEN}✅ 비교 리포트 완료${NC}"
 
 # ============================================================
 # 최종 보고
 # ============================================================
+echo ""
 echo -e "${BLUE}╔══════════════════════════════════════════╗${NC}"
 echo -e "${BLUE}║  📊 최종 보고                              ║${NC}"
 echo -e "${BLUE}╚══════════════════════════════════════════╝${NC}"
@@ -540,31 +662,29 @@ echo ""
 echo -e "  📁 원본:          $ORIGINAL_DIR"
 echo -e "  📁 개선본:        ${MAGENTA}$IMPROVED_DIR${NC}"
 echo ""
-echo -e "  📝 개선 요구사항:  docs_improvement/improvement_requirements.md"
-echo -e "  🔬 분석 및 계획:   docs_improvement/improvement_plan.md"
-echo -e "  🔨 구현 기록:      docs_improvement/implementation.md"
-echo -e "  🔍 검증 결과:      docs_improvement/eval_round_*.md"
-
-FIX_FILES=$(ls "$DOCS_DIR"/fix_round_*.md 2>/dev/null | wc -l)
-if [ "$FIX_FILES" -gt 0 ]; then
-    echo -e "  🔧 수정 기록:      docs_improvement/fix_round_*.md (${FIX_FILES}건)"
-fi
-
-echo -e "  📊 비교 리포트:    docs_improvement/comparison_report.md"
+echo -e "  ${MAGENTA}🧬 진화 기록:${NC}"
+for i in $(seq 1 $EVOLUTION_COUNT); do
+    V_SCORE=$(grep -oP '종합 점수:\s*\K[0-9]+' "$DOCS_DIR/quality_eval_round_${i}.md" 2>/dev/null || echo "?")
+    if [ "$i" -eq "$BEST_EVOLUTION" ]; then
+        echo -e "    🏆 라운드 ${i}: ${V_SCORE}/10 ← 최종 선정"
+    else
+        echo -e "    📦 라운드 ${i}: ${V_SCORE}/10"
+    fi
+done
 echo ""
-echo -e "  검증→수정 루프:   ${FIX_COUNT}회"
-echo -e "  재설계 횟수:      ${REPLAN_COUNT}회"
+echo -e "  총 진화 라운드:   ${EVOLUTION_COUNT}회"
+echo -e "  최고 점수:        ${BEST_SCORE}/10"
 echo ""
 
-if [ "$HAS_BUGS" = false ]; then
-    echo -e "${GREEN}  ✅ 최종 결과: 성공${NC}"
-    echo ""
-    echo -e "${GREEN}  👉 개선본이 마음에 들면 원본을 교체하세요:${NC}"
-    echo -e "     mv \"$ORIGINAL_DIR\" \"${ORIGINAL_DIR}_backup\""
-    echo -e "     mv \"$IMPROVED_DIR\" \"$ORIGINAL_DIR\""
+if [ "$QUALITY_PASS" = true ]; then
+    echo -e "${GREEN}  ✅ 최종 결과: 품질 기준 달성 (${QUALITY_THRESHOLD}/10 이상)${NC}"
 else
-    echo -e "${RED}  ⚠️  최종 결과: 수동 확인 필요${NC}"
+    echo -e "${YELLOW}  ⚠️  최종 결과: 최고 점수 ${BEST_SCORE}/10 (목표: ${QUALITY_THRESHOLD}/10)${NC}"
 fi
 
+echo ""
+echo -e "${GREEN}  👉 개선본이 마음에 들면 원본을 교체하세요:${NC}"
+echo -e "     mv \"$ORIGINAL_DIR\" \"${ORIGINAL_DIR}_backup\""
+echo -e "     mv \"$IMPROVED_DIR\" \"$ORIGINAL_DIR\""
 echo ""
 echo -e "${BLUE}══════════════════════════════════════════${NC}"
